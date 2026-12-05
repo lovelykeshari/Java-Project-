@@ -1,57 +1,48 @@
 /*
  * ============================================================================
- *  ONLINE EVENT MANAGEMENT SYSTEM  -  pure Java (JDK only, no external libs)
+ *  ONLINE EVENT MANAGEMENT SYSTEM  -  Java 17, Jakarta Servlet 6, JDBC (H2)
  * ============================================================================
- *  Roles      : Admin, Event Organizer, Attendee (each with its own dashboard)
+ *  Roles      : Admin, Event Organizer, Attendee
  *
- *  Review-1 rubric coverage
- *  ------------------------
- *  1. Problem understanding & solution design
- *       -> layered design: Models -> DataStore (persistence) -> Services -> UI
- *  2. Core Java concepts
- *       -> OOP        : abstract User + Admin/Organizer/Attendee, interfaces
- *                       (DataStore, PaymentProcessor), encapsulation, enums,
- *                       records, polymorphism
- *       -> Collections: Map, List, Deque, Set, Optional, Streams
- *       -> Exceptions : custom checked exception hierarchy (EMSException ...)
- *       -> Threads    : ExecutorService (async notifications, concurrent
- *                       ticket-purchase demo, multi-threaded web server),
- *                       synchronized store, ConcurrentHashMap, AtomicInteger
- *  3. Database integration (JDBC)
- *       -> JdbcStore: schema design (7 tables, FKs), CRUD with
- *          PreparedStatement, transaction handling (commit / rollback)
- *  4. Servlets & web integration (request/response + session management)
- *       -> WebServer built on the JDK's com.sun.net.httpserver (servlet-style
- *          request/response cycle), cookie based SessionManager
+ *  Layers (sections below): enums and exceptions, model, utilities,
+ *  persistence (DAO), services, web (servlets and filters), console, demo data,
+ *  configuration and tests, entry points.
  *
- *  Compile & run
- *  -------------
- *      javac EventManagementSystem.java
- *      java EventManagementSystem                 (console, in-memory data)
- *      java EventManagementSystem --demo          (sample data + thread demo)
- *      java EventManagementSystem --web --port 8080
- *      java EventManagementSystem --jdbc-url jdbc:sqlite:ems.db   (needs driver on classpath)
+ *  Web    : build a WAR with the supplied pom.xml and deploy to Tomcat 10.1
+ *  Console: mvn compile exec:java
+ *  Tests  : mvn compile exec:java -Dexec.args=--test
  *
- *  Default admin  : admin@ems.com / admin123
+ *  Demo admin : admin@example.com / Admin123!   (override: EVENT_ADMIN_PASSWORD)
  * ============================================================================
  */
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-
+import jakarta.servlet.Filter;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.ServletContextEvent;
+import jakarta.servlet.ServletContextListener;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletResponse;
+import jakarta.servlet.SessionCookieConfig;
+import jakarta.servlet.SessionTrackingMode;
+import jakarta.servlet.annotation.WebListener;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
 import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -59,9 +50,11 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -71,14 +64,17 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 /* ========================================================================== */
 /*  1. ENUMS & EXCEPTIONS                                                     */
@@ -108,7 +104,7 @@ abstract class User {
     private int id;
     private String name;
     private String email;
-    private String password;          // SHA-256 hash, never plain text
+    private String password;          // salted PBKDF2 hash, never plain text
     private final Role role;
     private String city = "";
     private String preferences = "";
@@ -250,7 +246,10 @@ final class Validator {
         return v.toLowerCase();
     }
     static void positive(double value, String field) throws ValidationException {
-        if (value < 0) throw new ValidationException(field + " cannot be negative.");
+        if (!Double.isFinite(value) || value < 0) throw new ValidationException(field + " must be zero or more.");
+    }
+    static void maxLength(String value, int max, String field) throws ValidationException {
+        if (value != null && value.length() > max) throw new ValidationException(field + " must be at most " + max + " characters.");
     }
     /** Luhn checksum used by the mock payment gateway. */
     static boolean luhn(String number) {
@@ -264,16 +263,39 @@ final class Validator {
     }
 }
 
+/** Salted PBKDF2 password hashing. Stored form: pbkdf2$iterations$salt$hash */
 final class Security {
+    private static final int ITERATIONS = 600_000;
+    private static final int SALT_BYTES = 16;
+    private static final int KEY_BITS = 256;
+    private static final SecureRandom RANDOM = new SecureRandom();
     private Security() { }
+
     static String hash(String plain) {
+        byte[] salt = new byte[SALT_BYTES];
+        RANDOM.nextBytes(salt);
+        Base64.Encoder b64 = Base64.getEncoder();
+        return "pbkdf2$" + ITERATIONS + "$" + b64.encodeToString(salt) + "$" + b64.encodeToString(derive(plain, salt, ITERATIONS));
+    }
+
+    static boolean verify(String plain, String stored) {
+        String[] part = stored.split("\\$");
+        if (part.length != 4 || !part[0].equals("pbkdf2")) return false;
         try {
-            byte[] bytes = MessageDigest.getInstance("SHA-256").digest(plain.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : bytes) sb.append(String.format("%02x", b));
-            return sb.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 not available", e);
+            byte[] salt = Base64.getDecoder().decode(part[2]);
+            byte[] expected = Base64.getDecoder().decode(part[3]);
+            return MessageDigest.isEqual(expected, derive(plain, salt, Integer.parseInt(part[1])));
+        } catch (IllegalArgumentException e) { return false; }
+    }
+
+    private static byte[] derive(String plain, byte[] salt, int iterations) {
+        PBEKeySpec spec = new PBEKeySpec(plain.toCharArray(), salt, iterations, KEY_BITS);
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("PBKDF2 not available", e);
+        } finally {
+            spec.clearPassword();
         }
     }
 }
@@ -388,8 +410,11 @@ class InMemoryStore implements DataStore {
 
     @Override public synchronized Ticket addTicket(Ticket t) { t.setId(ticketSeq.getAndIncrement()); tickets.put(t.getId(), t); return t; }
     @Override public synchronized void updateTicket(Ticket t) throws EMSException {
-        if (!tickets.containsKey(t.getId())) throw new NotFoundException("Ticket not found: " + t.getId());
-        tickets.put(t.getId(), t);
+        Ticket current = tickets.get(t.getId());
+        if (current == null) throw new NotFoundException("Ticket not found: " + t.getId());
+        if (t.getQuantity() < current.getSold()) throw new ValidationException("Quantity is below tickets already sold.");
+        current.setPrice(t.getPrice());
+        current.setQuantity(t.getQuantity());
     }
     @Override public synchronized Optional<Ticket> findTicket(int id) { return Optional.ofNullable(tickets.get(id)); }
     @Override public synchronized List<Ticket> ticketsForEvent(int eventId) {
@@ -430,20 +455,35 @@ class InMemoryStore implements DataStore {
 }
 
 /**
- * JDBC store (MySQL / SQLite / any JDBC database).
+ * JDBC store (H2 by default; MySQL and SQLite dialects also provided).
  * Demonstrates: schema design, CRUD with PreparedStatement, transactions.
  * The matching JDBC driver jar must be on the classpath.
  */
-class JdbcStore implements DataStore {
+class JdbcStore implements DataStore, AutoCloseable {
     private interface RowMapper<T> { T map(ResultSet rs) throws SQLException; }
 
     private final Connection con;
     private final boolean mysql;
+    private final boolean h2;
+
+    /** Needed inside Tomcat, where drivers in WEB-INF/lib are not registered automatically. */
+    private static void loadDriver(String url) throws EMSException {
+        String driver = url.startsWith("jdbc:h2") ? "org.h2.Driver"
+                : url.startsWith("jdbc:sqlite") ? "org.sqlite.JDBC"
+                : url.startsWith("jdbc:mysql") ? "com.mysql.cj.jdbc.Driver" : null;
+        if (driver == null) return;
+        try { Class.forName(driver); }
+        catch (ClassNotFoundException e) { throw new EMSException("JDBC driver not on the classpath: " + driver, e); }
+    }
+
+    @Override public synchronized void close() throws SQLException { con.close(); }
 
     JdbcStore(String url, String user, String password) throws EMSException {
+        loadDriver(url);
         try {
-            this.con = (user == null || user.isEmpty()) ? DriverManager.getConnection(url)
-                                                         : DriverManager.getConnection(url, user, password);
+            this.con = (url.startsWith("jdbc:sqlite") || user == null || user.isEmpty())
+                    ? DriverManager.getConnection(url) : DriverManager.getConnection(url, user, password);
+            this.h2 = url.startsWith("jdbc:h2");
             this.mysql = url.startsWith("jdbc:mysql") || url.startsWith("jdbc:mariadb");
             if (url.startsWith("jdbc:sqlite")) { try (Statement st = con.createStatement()) { st.execute("PRAGMA foreign_keys = ON"); } }
             createSchema();
@@ -454,15 +494,16 @@ class JdbcStore implements DataStore {
 
     /* ---------------- schema design ---------------- */
     private void createSchema() throws SQLException {
-        String pk = mysql ? "INT PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY AUTOINCREMENT";
+        String pk = mysql ? "INT PRIMARY KEY AUTO_INCREMENT"
+                : h2 ? "INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY" : "INTEGER PRIMARY KEY AUTOINCREMENT";
         String[] ddl = {
             "CREATE TABLE IF NOT EXISTS users (id " + pk + ", name VARCHAR(100) NOT NULL, email VARCHAR(150) NOT NULL UNIQUE, "
-                + "password VARCHAR(64) NOT NULL, role VARCHAR(20) NOT NULL, city VARCHAR(100), preferences VARCHAR(255))",
+                + "password VARCHAR(255) NOT NULL, role VARCHAR(20) NOT NULL, city VARCHAR(100), preferences VARCHAR(255))",
             "CREATE TABLE IF NOT EXISTS events (id " + pk + ", organizer_id INT NOT NULL, title VARCHAR(150) NOT NULL, "
                 + "description VARCHAR(1000), event_date VARCHAR(10) NOT NULL, event_time VARCHAR(8) NOT NULL, "
                 + "venue VARCHAR(150) NOT NULL, status VARCHAR(20) NOT NULL, "
                 + "FOREIGN KEY (organizer_id) REFERENCES users(id) ON DELETE CASCADE)",
-            "CREATE TABLE IF NOT EXISTS tickets (id " + pk + ", event_id INT NOT NULL, price DOUBLE NOT NULL, "
+            "CREATE TABLE IF NOT EXISTS tickets (id " + pk + ", event_id INT NOT NULL, price DOUBLE PRECISION NOT NULL, "
                 + "quantity INT NOT NULL, sold INT NOT NULL DEFAULT 0, "
                 + "FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE)",
             "CREATE TABLE IF NOT EXISTS registrations (id " + pk + ", event_id INT NOT NULL, attendee_id INT NOT NULL, "
@@ -470,7 +511,7 @@ class JdbcStore implements DataStore {
                 + "FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE, "
                 + "FOREIGN KEY (attendee_id) REFERENCES users(id) ON DELETE CASCADE)",
             "CREATE TABLE IF NOT EXISTS purchases (id " + pk + ", ticket_id INT NOT NULL, event_id INT NOT NULL, "
-                + "attendee_id INT NOT NULL, quantity INT NOT NULL, amount DOUBLE NOT NULL, purchased_at VARCHAR(40) NOT NULL, "
+                + "attendee_id INT NOT NULL, quantity INT NOT NULL, amount DOUBLE PRECISION NOT NULL, purchased_at VARCHAR(40) NOT NULL, "
                 + "FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE, "
                 + "FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE, "
                 + "FOREIGN KEY (attendee_id) REFERENCES users(id) ON DELETE CASCADE)",
@@ -586,8 +627,9 @@ class JdbcStore implements DataStore {
         return t;
     }
     @Override public synchronized void updateTicket(Ticket t) throws EMSException {
-        if (update("UPDATE tickets SET price=?, quantity=?, sold=? WHERE id=?", t.getPrice(), t.getQuantity(), t.getSold(), t.getId()) == 0)
-            throw new NotFoundException("Ticket not found: " + t.getId());
+        if (update("UPDATE tickets SET price=?, quantity=? WHERE id=? AND sold<=?",
+                t.getPrice(), t.getQuantity(), t.getId(), t.getQuantity()) == 0)
+            throw new ValidationException("Ticket not found, or quantity is below tickets already sold.");
     }
     @Override public synchronized Optional<Ticket> findTicket(int id) throws EMSException {
         return query("SELECT * FROM tickets WHERE id=?", JdbcStore::mapTicket, id).stream().findFirst();
@@ -687,7 +729,13 @@ class NotificationService {
     /** Block until every queued notification has been delivered. */
     void flush() {
         try { worker.submit(() -> { }).get(5, TimeUnit.SECONDS); }
-        catch (Exception ignored) { Thread.currentThread().interrupt(); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        catch (ExecutionException | TimeoutException e) { ActivityLog.record("Notification flush incomplete: " + e); }
+    }
+    /** Delivers queued notifications, then stops the worker thread. */
+    void close() {
+        flush();
+        worker.shutdown();
     }
 }
 
@@ -706,7 +754,11 @@ class UserService {
     }
     User createAccount(String name, String email, String password, Role role, String city) throws EMSException {
         Validator.required(name, "Name");
-        if (password == null || password.length() < 6) throw new ValidationException("Password must be at least 6 characters.");
+        if (password == null || password.length() < 8 || password.length() > 128)
+            throw new ValidationException("Password must be 8 to 128 characters.");
+        Validator.maxLength(name, 100, "Name");
+        Validator.maxLength(email, 150, "Email");
+        Validator.maxLength(city, 100, "City");
         User u = User.create(0, name.trim(), Validator.email(email), Security.hash(password), role);
         u.setCity(city);
         store.addUser(u);
@@ -716,11 +768,14 @@ class UserService {
     User login(String email, String password) throws EMSException {
         User u = store.findUserByEmail(email == null ? "" : email.trim())
                 .orElseThrow(() -> new AuthException("Invalid email or password."));
-        if (!u.getPassword().equals(Security.hash(password == null ? "" : password))) throw new AuthException("Invalid email or password.");
+        if (!Security.verify(password == null ? "" : password, u.getPassword())) throw new AuthException("Invalid email or password.");
         ActivityLog.record("Login: " + u.getEmail());
         return u;
     }
     void updateProfile(User actor, String name, String city, String preferences) throws EMSException {
+        Validator.maxLength(name, 100, "Name");
+        Validator.maxLength(city, 100, "City");
+        Validator.maxLength(preferences, 255, "Preferences");
         if (name != null && !name.isBlank()) actor.setName(name.trim());
         if (city != null && !city.isBlank()) actor.setCity(city.trim());
         if (preferences != null && !preferences.isBlank()) actor.setPreferences(preferences.trim());
@@ -753,6 +808,9 @@ class AdminService {
     String updateUser(User actor, int id, String name, String email, Role role) throws EMSException {
         UserService.requireRole(actor, Role.ADMIN);
         User old = store.findUser(id).orElseThrow(() -> new NotFoundException("User not found: " + id));
+        if (actor.getId() == id && role != null && role != Role.ADMIN) throw new ValidationException("You cannot change your own role.");
+        Validator.maxLength(name, 100, "Name");
+        Validator.maxLength(email, 150, "Email");
         User updated = User.create(id, name == null || name.isBlank() ? old.getName() : name.trim(),
                 email == null || email.isBlank() ? old.getEmail() : Validator.email(email),
                 old.getPassword(), role == null ? old.getRole() : role);
@@ -812,12 +870,22 @@ class OrganizerService {
     Event createEvent(User actor, String title, String description, LocalDate date, LocalTime time, String venue) throws EMSException {
         UserService.requireRole(actor, Role.ORGANIZER);
         Validator.required(title, "Title"); Validator.required(venue, "Venue");
+        checkLengths(title, description, venue);
         if (date.isBefore(LocalDate.now())) throw new ValidationException("Event date cannot be in the past.");
         boolean auto = Boolean.parseBoolean(store.getSetting("auto_approve_events", "false"));
         Event e = store.addEvent(new Event(0, actor.getId(), title.trim(), description == null ? "" : description.trim(),
                 date, time, venue.trim(), auto ? EventStatus.APPROVED : EventStatus.PENDING));
         ActivityLog.record("Event created: #" + e.getId() + " by " + actor.getEmail());
         return e;
+    }
+    private static void checkLengths(String title, String description, String venue) throws ValidationException {
+        Validator.maxLength(title, 150, "Title");
+        Validator.maxLength(description, 1000, "Description");
+        Validator.maxLength(venue, 150, "Venue");
+    }
+    List<Registration> registrationsFor(User actor, int eventId) throws EMSException {
+        owned(actor, eventId);
+        return store.registrations().stream().filter(r -> r.eventId() == eventId).collect(Collectors.toList());
     }
     private Event owned(User actor, int eventId) throws EMSException {
         UserService.requireRole(actor, Role.ORGANIZER);
@@ -828,9 +896,11 @@ class OrganizerService {
     /** Blank / null arguments mean "keep current value". */
     String updateEvent(User actor, int eventId, String title, String description, LocalDate date, LocalTime time, String venue) throws EMSException {
         Event e = owned(actor, eventId);
+        checkLengths(title, description, venue);
+        if (date != null && date.isBefore(LocalDate.now())) throw new ValidationException("Date cannot be in the past.");
         if (title != null && !title.isBlank()) e.setTitle(title.trim());
         if (description != null && !description.isBlank()) e.setDescription(description.trim());
-        if (date != null) { if (date.isBefore(LocalDate.now())) throw new ValidationException("Date cannot be in the past."); e.setDate(date); }
+        if (date != null) e.setDate(date);
         if (time != null) e.setTime(time);
         if (venue != null && !venue.isBlank()) e.setVenue(venue.trim());
         if (e.getStatus() == EventStatus.REJECTED) e.setStatus(EventStatus.PENDING);   // re-submit for approval
@@ -868,8 +938,7 @@ class OrganizerService {
         owned(actor, t.getEventId());
         Validator.positive(price, "Price");
         if (quantity < t.getSold()) throw new ValidationException("Quantity cannot be lower than tickets already sold (" + t.getSold() + ").");
-        t.setPrice(price); t.setQuantity(quantity);
-        store.updateTicket(t);
+        store.updateTicket(new Ticket(t.getId(), t.getEventId(), price, quantity, t.getSold()));
         return "Ticket #" + ticketId + " updated successfully.";
     }
     List<Ticket> ticketsFor(User actor, int eventId) throws EMSException { owned(actor, eventId); return store.ticketsForEvent(eventId); }
@@ -878,6 +947,7 @@ class OrganizerService {
     int sendMessage(User actor, int eventId, String message) throws EMSException {
         Event e = owned(actor, eventId);
         Validator.required(message, "Message");
+        Validator.maxLength(message, 800, "Message");
         List<Registration> targets = store.registrations().stream().filter(r -> r.eventId() == eventId).toList();
         for (Registration r : targets) notifier.notifyUser(r.attendeeId(), "[" + e.getTitle() + "] " + message.trim());
         ActivityLog.record("Organizer " + actor.getEmail() + " messaged " + targets.size() + " attendee(s) of event #" + eventId);
@@ -922,7 +992,7 @@ class AttendeeService {
 
     private Event approvedEvent(int eventId) throws EMSException {
         Event e = store.findEvent(eventId).orElseThrow(() -> new NotFoundException("Event not found: " + eventId));
-        if (e.getStatus() != EventStatus.APPROVED) throw new ValidationException("Event is not open for registration.");
+        if (e.getStatus() != EventStatus.APPROVED || !e.isUpcoming()) throw new ValidationException("Event is not open for registration.");
         return e;
     }
     String register(User actor, int eventId) throws EMSException {
@@ -1050,171 +1120,643 @@ class StatsService {
 }
 
 /* ========================================================================== */
-/*  6. WEB LAYER  (servlet-style request/response + session management)       */
+/*  6. WEB LAYER  (Jakarta Servlets, filters, HttpSession, HTML pages)        */
 /* ========================================================================== */
 
-class SessionManager {
-    record Session(User user, Instant created, Instant lastAccess) { }
-    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
-    private final DataStore store;
-    SessionManager(DataStore store) { this.store = store; }
+/** Everything the servlets and the console need, wired once by constructor injection. */
+final class AppContext implements AutoCloseable {
+    final DataStore store;
+    final NotificationService notifier;
+    final UserService users;
+    final AdminService admin;
+    final OrganizerService organizer;
+    final AttendeeService attendee;
+    final StatsService stats;
+    final LoginThrottle throttle = new LoginThrottle(5, Duration.ofMinutes(5));
 
-    String create(User u) {
-        String token = UUID.randomUUID().toString();
-        sessions.put(token, new Session(u, Instant.now(), Instant.now()));
-        return token;
+    AppContext(DataStore store) throws EMSException {
+        this.store = store;
+        Map<String, String> defaults = new LinkedHashMap<>();
+        defaults.put("system_name", "Online Event Management System");
+        defaults.put("auto_approve_events", "false");
+        defaults.put("max_tickets_per_purchase", "10");
+        defaults.put("session_timeout_minutes", "30");
+        for (var d : defaults.entrySet())
+            if (store.getSetting(d.getKey(), null) == null) store.setSetting(d.getKey(), d.getValue());
+        notifier = new NotificationService(store);
+        users = new UserService(store);
+        admin = new AdminService(store, users, notifier);
+        organizer = new OrganizerService(store, notifier);
+        attendee = new AttendeeService(store, notifier, new MockPaymentProcessor(), users);
+        stats = new StatsService(store);
     }
-    Optional<User> get(String token) throws EMSException {
-        if (token == null) return Optional.empty();
-        Session s = sessions.get(token);
-        if (s == null) return Optional.empty();
-        long timeoutMin = Long.parseLong(store.getSetting("session_timeout_minutes", "30"));
-        if (Instant.now().isAfter(s.lastAccess().plusSeconds(timeoutMin * 60))) { sessions.remove(token); return Optional.empty(); }
-        sessions.put(token, new Session(s.user(), s.created(), Instant.now()));
-        return Optional.of(s.user());
+
+    /** Creates the first administrator if it does not exist yet. */
+    User ensureAdmin() throws EMSException {
+        Optional<User> existing = store.findUserByEmail("admin@example.com");
+        if (existing.isPresent()) return existing.get();
+        String password = Config.env("EVENT_ADMIN_PASSWORD", "Admin123!");
+        return users.createAccount("System Admin", "admin@example.com", password, Role.ADMIN, "HQ");
     }
-    void invalidate(String token) { if (token != null) sessions.remove(token); }
+
+    @Override public void close() {
+        notifier.close();
+        if (store instanceof AutoCloseable c) {
+            try { c.close(); } catch (Exception e) { ActivityLog.record("Store close failed: " + e.getMessage()); }
+        }
+    }
 }
 
-class WebServer {
-    private final HttpServer server;
-    private final SessionManager sessions;
-    private final UserService users;
-    private final AdminService admin;
-    private final OrganizerService organizer;
-    private final AttendeeService attendee;
-    private final StatsService stats;
+/** Locks one email + client address pair for a while after repeated failed logins. */
+final class LoginThrottle {
+    private record Attempts(int count, Instant last) { }
+    private final Map<String, Attempts> attempts = new ConcurrentHashMap<>();
+    private final int limit;
+    private final Duration lockFor;
 
-    WebServer(int port, DataStore store, UserService users, AdminService admin, OrganizerService organizer,
-              AttendeeService attendee, StatsService stats) throws IOException {
-        this.users = users; this.admin = admin; this.organizer = organizer; this.attendee = attendee; this.stats = stats;
-        this.sessions = new SessionManager(store);
-        server = HttpServer.create(new InetSocketAddress(port), 0);
-        server.createContext("/", this::handle);
-        server.setExecutor(Executors.newFixedThreadPool(8));          // multi-threaded request handling
+    LoginThrottle(int limit, Duration lockFor) { this.limit = limit; this.lockFor = lockFor; }
+
+    boolean isLocked(String key) {
+        Attempts a = attempts.get(key);
+        if (a == null) return false;
+        if (Instant.now().isAfter(a.last().plus(lockFor))) { attempts.remove(key); return false; }
+        return a.count() >= limit;
     }
-    void start() { server.start(); }
+    void failed(String key) {
+        attempts.merge(key, new Attempts(1, Instant.now()), (old, one) -> new Attempts(old.count() + 1, Instant.now()));
+    }
+    void succeeded(String key) { attempts.remove(key); }
+}
 
-    private void handle(HttpExchange ex) throws IOException {
-        int status = 200;
-        String body;
+/** Small HTML builder. Every piece of user data goes through esc(). */
+final class Html {
+    private Html() { }
+
+    static String esc(Object value) {
+        if (value == null) return "";
+        return value.toString().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
+    }
+
+    static String input(String label, String name, String type, Object value, boolean required) {
+        String step = type.equals("number") ? " step=\"any\" min=\"0\"" : "";
+        return "<label>" + esc(label) + "<input name=\"" + name + "\" type=\"" + type + "\" value=\"" + esc(value) + "\""
+                + step + (required ? " required" : "") + "></label>";
+    }
+
+    static String select(String label, String name, Object selected, Object... options) {
+        StringBuilder sb = new StringBuilder("<label>" + esc(label) + "<select name=\"" + name + "\">");
+        for (Object o : options)
+            sb.append("<option").append(o.toString().equals(String.valueOf(selected)) ? " selected" : "")
+              .append('>').append(esc(o)).append("</option>");
+        return sb.append("</select></label>").toString();
+    }
+
+    /** POST form with the CSRF token. hidden = alternating name, value. */
+    static String form(HttpServletRequest req, String path, String fields, String button, Object... hidden) {
+        StringBuilder sb = new StringBuilder("<form method=\"post\" action=\"" + esc(req.getContextPath() + path) + "\">");
+        sb.append("<input type=\"hidden\" name=\"csrf\" value=\"").append(esc(Csrf.token(req.getSession()))).append("\">");
+        for (int i = 0; i + 1 < hidden.length; i += 2)
+            sb.append("<input type=\"hidden\" name=\"").append(esc(hidden[i])).append("\" value=\"").append(esc(hidden[i + 1])).append("\">");
+        return sb.append(fields).append("<button type=\"submit\">").append(esc(button)).append("</button></form>").toString();
+    }
+
+    /** Cells are inserted as given: callers must esc() data. */
+    static String table(List<String> headers, List<List<String>> rows) {
+        if (rows.isEmpty()) return "<p>(none)</p>";
+        StringBuilder sb = new StringBuilder("<div class=\"scroll\"><table><tr>");
+        for (String h : headers) sb.append("<th>").append(esc(h)).append("</th>");
+        sb.append("</tr>");
+        for (List<String> row : rows) {
+            sb.append("<tr>");
+            for (String cell : row) sb.append("<td>").append(cell).append("</td>");
+            sb.append("</tr>");
+        }
+        return sb.append("</table></div>").toString();
+    }
+
+    static String page(HttpServletRequest req, User user, String title, String body) {
+        String base = esc(req.getContextPath());
+        StringBuilder nav = new StringBuilder("<nav>");
+        if (user == null) {
+            nav.append("<a href=\"" + base + "/login\">Login</a><a href=\"" + base + "/register\">Register</a>");
+        } else {
+            nav.append("<a href=\"" + base + "/dashboard\">Dashboard</a><a href=\"" + base + "/events\">Events</a>");
+            if (user.getRole() == Role.ADMIN)
+                nav.append("<a href=\"" + base + "/admin/users\">Users</a><a href=\"" + base + "/admin/events\">Approvals</a>"
+                        + "<a href=\"" + base + "/admin/settings\">Settings</a>");
+            if (user.getRole() == Role.ORGANIZER) nav.append("<a href=\"" + base + "/organizer/events\">My events</a>");
+            if (user.getRole() == Role.ATTENDEE) nav.append("<a href=\"" + base + "/profile\">Profile</a>");
+            nav.append("<span>").append(esc(user.getName())).append(" (").append(user.getRole()).append(")</span>");
+            nav.append(form(req, "/logout", "", "Logout"));
+        }
+        nav.append("</nav>");
+        return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" + esc(title) + "</title><style>"
+                + "body{font-family:system-ui,sans-serif;max-width:960px;margin:0 auto;padding:16px;line-height:1.5;color:#1c2430}"
+                + "nav{display:flex;flex-wrap:wrap;gap:12px;align-items:center;border-bottom:1px solid #ccd;padding-bottom:8px}"
+                + "nav form{margin:0}form{margin:8px 0;display:flex;flex-wrap:wrap;gap:8px;align-items:end}"
+                + "label{display:flex;flex-direction:column;font-size:.85rem}input,select,button{padding:6px;font:inherit}"
+                + ".scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccd;padding:6px;text-align:left;vertical-align:top}"
+                + "pre{background:#f3f4f8;padding:12px;overflow-x:auto}.msg{background:#e7f6e7;padding:8px}.err{background:#fde8e8;padding:8px}"
+                + "</style></head><body>" + nav + "<h1>" + esc(title) + "</h1>" + body + "</body></html>";
+    }
+}
+
+/** Synchronizer-token CSRF protection. */
+final class Csrf {
+    static final String ATTRIBUTE = "csrfToken";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private Csrf() { }
+
+    static String token(HttpSession session) {
+        synchronized (session) {
+            String token = (String) session.getAttribute(ATTRIBUTE);
+            if (token == null) {
+                byte[] bytes = new byte[32];
+                RANDOM.nextBytes(bytes);
+                token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+                session.setAttribute(ATTRIBUTE, token);
+            }
+            return token;
+        }
+    }
+
+    static boolean matches(HttpSession session, String submitted) {
+        if (session == null || submitted == null) return false;
+        String expected = (String) session.getAttribute(ATTRIBUTE);
+        return expected != null && MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                submitted.getBytes(StandardCharsets.UTF_8));
+    }
+}
+
+/** Sets UTF-8 and security headers, then rejects any POST without a valid CSRF token. */
+class SecurityFilter implements Filter {
+    @Override public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+            throws IOException, ServletException {
+        HttpServletRequest req = (HttpServletRequest) request;
+        HttpServletResponse res = (HttpServletResponse) response;
+        req.setCharacterEncoding("UTF-8");
+        res.setHeader("Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Frame-Options", "DENY");
+        res.setHeader("Referrer-Policy", "same-origin");
+        res.setHeader("Cache-Control", "no-store");
+        if (req.getMethod().equals("POST") && !Csrf.matches(req.getSession(false), req.getParameter("csrf"))) {
+            res.sendError(HttpServletResponse.SC_FORBIDDEN, "Invalid or missing CSRF token. Reload the page and try again.");
+            return;
+        }
+        chain.doFilter(request, response);
+    }
+}
+
+/** Requires a signed-in user and enforces the role for each restricted path. */
+class AuthFilter implements Filter {
+    private final AppContext app;
+    AuthFilter(AppContext app) { this.app = app; }
+
+    @Override public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+            throws IOException, ServletException {
+        HttpServletRequest req = (HttpServletRequest) request;
+        HttpServletResponse res = (HttpServletResponse) response;
+        String path = req.getServletPath() + (req.getPathInfo() == null ? "" : req.getPathInfo());
+        if (path.isEmpty() || path.equals("/") || path.equals("/login") || path.equals("/register")) {
+            chain.doFilter(request, response);
+            return;
+        }
+        HttpSession session = req.getSession(false);
+        Object id = session == null ? null : session.getAttribute("userId");
+        User user = null;
+        if (id instanceof Integer userId) {
+            try { user = app.store.findUser(userId).orElse(null); }       // role is re-read on every request
+            catch (EMSException e) { throw new ServletException("Cannot load the signed-in user", e); }
+        }
+        if (user == null) {
+            if (session != null && id != null) session.invalidate();      // account was deleted
+            res.sendRedirect(req.getContextPath() + "/login");
+            return;
+        }
+        Role needed = path.startsWith("/admin/") ? Role.ADMIN
+                : path.startsWith("/organizer/") ? Role.ORGANIZER
+                : (path.equals("/profile") || path.startsWith("/attendee/")) ? Role.ATTENDEE : null;
+        if (needed != null && user.getRole() != needed) {
+            res.sendError(HttpServletResponse.SC_FORBIDDEN, "You are not allowed to open this page.");
+            return;
+        }
+        req.setAttribute("user", user);
+        chain.doFilter(request, response);
+    }
+}
+
+/** Base servlet: shared rendering, error mapping and Post/Redirect/Get. */
+abstract class PageServlet extends HttpServlet {
+    private static final long serialVersionUID = 1L;
+    protected final transient AppContext app;
+    protected PageServlet(AppContext app) { this.app = app; }
+
+    protected abstract String title();
+
+    /** HTML body of the page (GET, and re-display after a failed POST). */
+    protected String view(HttpServletRequest req, User user) throws EMSException {
+        throw new NotFoundException("Nothing to show here.");
+    }
+    /** Performs a POST action and returns the path to redirect to. */
+    protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        throw new NotFoundException("This page does not accept submissions.");
+    }
+
+    @Override protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        render(req, res, 200, null);
+    }
+
+    @Override protected void doPost(HttpServletRequest req, HttpServletResponse res) throws IOException {
         try {
-            body = route(ex);
-        } catch (AuthException e) { status = 401; body = "ERROR: " + e.getMessage(); }
-        catch (AccessDeniedException e) { status = 403; body = "ERROR: " + e.getMessage(); }
-        catch (NotFoundException e) { status = 404; body = "ERROR: " + e.getMessage(); }
-        catch (SoldOutException e) { status = 409; body = "ERROR: " + e.getMessage(); }
-        catch (EMSException | IllegalArgumentException | DateTimeParseException e) { status = 400; body = "ERROR: " + e.getMessage(); }
-        catch (Exception e) { status = 500; body = "ERROR: internal server error"; }
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
-        ex.sendResponseHeaders(status, bytes.length);
-        try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+            String next = submit(req, res, (User) req.getAttribute("user"));
+            res.sendRedirect(req.getContextPath() + next);
+        } catch (EMSException e) {
+            render(req, res, statusOf(e), safeMessage(e));
+        } catch (DateTimeParseException e) {
+            render(req, res, 400, "Invalid date or time.");
+        } catch (IllegalArgumentException e) {
+            render(req, res, 400, "Invalid value submitted.");
+        }
     }
 
-    private static Map<String, String> params(HttpExchange ex) throws IOException {
-        String raw = ex.getRequestURI().getRawQuery() == null ? "" : ex.getRequestURI().getRawQuery();
-        if (ex.getRequestMethod().equals("POST"))
-            raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8) + (raw.isEmpty() ? "" : "&" + raw);
-        Map<String, String> map = new LinkedHashMap<>();
-        for (String pair : raw.split("&")) {
-            if (pair.isBlank()) continue;
-            String[] kv = pair.split("=", 2);
-            map.put(URLDecoder.decode(kv[0], StandardCharsets.UTF_8), kv.length > 1 ? URLDecoder.decode(kv[1], StandardCharsets.UTF_8) : "");
-        }
-        return map;
+    private static int statusOf(EMSException e) {
+        if (e instanceof AuthException) return 401;
+        if (e instanceof AccessDeniedException) return 403;
+        if (e instanceof NotFoundException) return 404;
+        if (e instanceof SoldOutException) return 409;
+        return e.getCause() == null ? 400 : 500;
     }
-    private static String cookie(HttpExchange ex) {
-        String header = ex.getRequestHeaders().getFirst("Cookie");
-        if (header == null) return null;
-        for (String part : header.split(";")) {
-            String[] kv = part.trim().split("=", 2);
-            if (kv.length == 2 && kv[0].equals("SESSION")) return kv[1];
-        }
-        return null;
+    private String safeMessage(EMSException e) {
+        if (e.getCause() == null) return e.getMessage();
+        log("Request failed", e);                       // database details stay in the server log
+        return "The request could not be completed. Please try again.";
     }
-    private User current(HttpExchange ex) throws EMSException {
-        return sessions.get(cookie(ex)).orElseThrow(() -> new AuthException("Not logged in (or session expired). POST /api/login first."));
-    }
-    private static int intParam(Map<String, String> p, String key) throws ValidationException {
-        try { return Integer.parseInt(p.getOrDefault(key, "").trim()); }
-        catch (NumberFormatException e) { throw new ValidationException("Parameter '" + key + "' must be a number."); }
-    }
-    private static String join(List<?> items) { return items.stream().map(Object::toString).collect(Collectors.joining("\n")); }
 
-    private String route(HttpExchange ex) throws Exception {
-        String method = ex.getRequestMethod();
-        String path = ex.getRequestURI().getPath();
-        Map<String, String> p = params(ex);
-        String key = method + " " + path;
-
-        switch (key) {
-            case "GET /":
-                return """
-                        Online Event Management System - REST-style API (text responses)
-                        POST /api/register           name,email,password,role(ORGANIZER|ATTENDEE),city
-                        POST /api/login              email,password            -> sets SESSION cookie
-                        POST /api/logout
-                        GET  /api/events             list approved upcoming events (public)
-                        GET  /api/dashboard          role based dashboard (login required)
-                        POST /api/events/register    eventId                    (attendee)
-                        POST /api/tickets/purchase   ticketId,qty,card,expiry   (attendee)
-                        POST /api/organizer/events   title,description,date(yyyy-MM-dd),time(HH:mm),venue
-                        POST /api/admin/approve      eventId                    (admin)
-                        POST /api/admin/reject       eventId                    (admin)
-                        """;
-            case "POST /api/register": {
-                User u = users.selfRegister(p.get("name"), p.get("email"), p.get("password"),
-                        Role.valueOf(p.getOrDefault("role", "ATTENDEE").toUpperCase()), p.get("city"));
-                return "Registered successfully: " + u;
-            }
-            case "POST /api/login": {
-                User u = users.login(p.get("email"), p.get("password"));
-                ex.getResponseHeaders().add("Set-Cookie", "SESSION=" + sessions.create(u) + "; Path=/; HttpOnly");
-                return "Welcome " + u.getName() + " (" + u.getRole() + ")";
-            }
-            case "POST /api/logout":
-                sessions.invalidate(cookie(ex));
-                return "Logged out.";
-            case "GET /api/events": {
-                List<String> lines = new ArrayList<>();
-                for (Event e : attendee.browse()) {
-                    lines.add(e.toString());
-                    for (Ticket t : attendee.ticketsFor(e.getId())) lines.add("      " + t);
-                }
-                return lines.isEmpty() ? "No upcoming events." : String.join("\n", lines);
-            }
-            case "GET /api/dashboard": {
-                User u = current(ex);
-                switch (u.getRole()) {
-                    case ADMIN:
-                        return u.dashboardTitle() + "\nPending approvals:\n" + join(admin.pendingEvents(u)) + "\n\n" + stats.systemReport()
-                                + "\nRecent activity:\n" + String.join("\n", ActivityLog.recent(10));
-                    case ORGANIZER:
-                        return u.dashboardTitle() + "\nMy events:\n" + join(organizer.myEvents(u)) + "\n\n" + stats.organizerReport(u);
-                    default:
-                        return u.dashboardTitle() + "\nUpcoming (registered):\n" + join(attendee.myUpcoming(u))
-                                + "\n\nUpdates:\n" + join(attendee.updates(u));
-                }
-            }
-            case "POST /api/events/register":
-                return attendee.register(current(ex), intParam(p, "eventId"));
-            case "POST /api/tickets/purchase": {
-                Purchase pur = attendee.purchaseTicket(current(ex), intParam(p, "ticketId"), intParam(p, "qty"), p.get("card"), p.get("expiry"));
-                return String.format("Purchase confirmed. Purchase #%d, amount %.2f", pur.id(), pur.amount());
-            }
-            case "POST /api/organizer/events": {
-                Event e = organizer.createEvent(current(ex), p.get("title"), p.get("description"),
-                        LocalDate.parse(p.getOrDefault("date", "")), LocalTime.parse(p.getOrDefault("time", "")), p.get("venue"));
-                return "Event created successfully (" + e.getStatus() + "): " + e;
-            }
-            case "POST /api/admin/approve":
-                return admin.decide(current(ex), intParam(p, "eventId"), true);
-            case "POST /api/admin/reject":
-                return admin.decide(current(ex), intParam(p, "eventId"), false);
-            default:
-                throw new NotFoundException("No route for " + key);
+    private void render(HttpServletRequest req, HttpServletResponse res, int status, String error) throws IOException {
+        User user = (User) req.getAttribute("user");
+        HttpSession session = req.getSession();
+        StringBuilder body = new StringBuilder();
+        Object flash = session.getAttribute("flash");
+        if (flash != null) { body.append("<p class=\"msg\">").append(Html.esc(flash)).append("</p>"); session.removeAttribute("flash"); }
+        if (error != null) body.append("<p class=\"err\">").append(Html.esc(error)).append("</p>");
+        try {
+            body.append(view(req, user));
+        } catch (EMSException e) {
+            if (error == null) { status = statusOf(e); body.append("<p class=\"err\">").append(Html.esc(safeMessage(e))).append("</p>"); }
         }
+        res.setStatus(status);
+        res.setContentType("text/html; charset=UTF-8");
+        res.getWriter().write(Html.page(req, user, title(), body.toString()));
+    }
+
+    protected static void flash(HttpServletRequest req, String message) { req.getSession().setAttribute("flash", message); }
+
+    protected static String param(HttpServletRequest req, String name) {
+        String v = req.getParameter(name);
+        return v == null ? "" : v.trim();
+    }
+    protected static int intParam(HttpServletRequest req, String name) throws ValidationException {
+        try { return Integer.parseInt(param(req, name)); }
+        catch (NumberFormatException e) { throw new ValidationException("'" + name + "' must be a whole number."); }
+    }
+    protected static double doubleParam(HttpServletRequest req, String name) throws ValidationException {
+        try { return Double.parseDouble(param(req, name)); }
+        catch (NumberFormatException e) { throw new ValidationException("'" + name + "' must be a number."); }
+    }
+}
+
+class HomeServlet extends HttpServlet {
+    private static final long serialVersionUID = 1L;
+    @Override protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        HttpSession session = req.getSession(false);
+        boolean signedIn = session != null && session.getAttribute("userId") != null;
+        res.sendRedirect(req.getContextPath() + (signedIn ? "/dashboard" : "/login"));
+    }
+}
+
+class LoginServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    LoginServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "Login"; }
+
+    @Override protected String view(HttpServletRequest req, User user) {
+        return Html.form(req, "/login", Html.input("Email", "email", "email", "", true)
+                + Html.input("Password", "password", "password", "", true), "Sign in");
+    }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User ignored) throws EMSException {
+        String email = param(req, "email").toLowerCase(Locale.ROOT);
+        String key = email + "|" + req.getRemoteAddr();
+        if (app.throttle.isLocked(key)) throw new AuthException("Too many failed attempts. Try again in a few minutes.");
+        User user;
+        try {
+            user = app.users.login(email, req.getParameter("password"));
+        } catch (AuthException e) {
+            app.throttle.failed(key);
+            throw e;
+        }
+        app.throttle.succeeded(key);
+        HttpSession old = req.getSession(false);
+        if (old != null) old.invalidate();                      // prevents session fixation
+        HttpSession session = req.getSession(true);
+        session.setAttribute("userId", user.getId());
+        long minutes = Long.parseLong(app.store.getSetting("session_timeout_minutes", "30"));
+        session.setMaxInactiveInterval((int) Math.min(minutes, 1440) * 60);
+        return "/dashboard";
+    }
+}
+
+class RegisterServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    RegisterServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "Create account"; }
+
+    @Override protected String view(HttpServletRequest req, User user) {
+        return Html.form(req, "/register", Html.input("Name", "name", "text", "", true)
+                + Html.input("Email", "email", "email", "", true)
+                + Html.input("Password (8+ characters)", "password", "password", "", true)
+                + Html.input("City", "city", "text", "", false)
+                + Html.select("Role", "role", "ATTENDEE", Role.ATTENDEE, Role.ORGANIZER), "Register");
+    }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User ignored) throws EMSException {
+        app.users.selfRegister(param(req, "name"), param(req, "email"), req.getParameter("password"),
+                Role.valueOf(param(req, "role")), param(req, "city"));
+        flash(req, "Account created. You can now sign in.");
+        return "/login";
+    }
+}
+
+class LogoutServlet extends HttpServlet {
+    private static final long serialVersionUID = 1L;
+    @Override protected void doPost(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        HttpSession session = req.getSession(false);
+        if (session != null) session.invalidate();
+        res.sendRedirect(req.getContextPath() + "/login");
+    }
+}
+
+class DashboardServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    DashboardServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "Dashboard"; }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        StringBuilder sb = new StringBuilder("<h2>" + Html.esc(user.dashboardTitle()) + "</h2>");
+        switch (user.getRole()) {
+            case ADMIN -> {
+                sb.append("<p>Pending approvals: ").append(app.admin.pendingEvents(user).size()).append("</p>");
+                sb.append("<pre>").append(Html.esc(app.stats.systemReport())).append("</pre>");
+                sb.append("<h2>Recent activity</h2><pre>").append(Html.esc(String.join("\n", ActivityLog.recent(15)))).append("</pre>");
+            }
+            case ORGANIZER -> {
+                sb.append("<pre>").append(Html.esc(app.stats.organizerReport(user))).append("</pre>");
+                sb.append(notifications(app.store.notificationsFor(user.getId())));
+            }
+            case ATTENDEE -> {
+                List<List<String>> history = new ArrayList<>();
+                for (Registration r : app.attendee.history(user))
+                    history.add(List.of(Html.esc(eventTitle(r.eventId())), Html.esc(r.status()), Html.esc(r.registeredAt().toLocalDate())));
+                sb.append("<h2>Registration history</h2>").append(Html.table(List.of("Event", "Status", "Date"), history));
+                List<List<String>> bought = new ArrayList<>();
+                for (Purchase p : app.attendee.myPurchases(user))
+                    bought.add(List.of(Html.esc(eventTitle(p.eventId())), String.valueOf(p.quantity()),
+                            String.format("%.2f", p.amount()), Html.esc(p.purchasedAt().toLocalDate())));
+                sb.append("<h2>Ticket purchases</h2>").append(Html.table(List.of("Event", "Qty", "Amount", "Date"), bought));
+                List<List<String>> upcoming = new ArrayList<>();
+                for (Event e : app.attendee.myUpcoming(user))
+                    upcoming.add(List.of(Html.esc(e.getTitle()), Html.esc(e.getDate() + " " + e.getTime()), Html.esc(e.getVenue())));
+                sb.append("<h2>My upcoming events</h2>").append(Html.table(List.of("Event", "When", "Venue"), upcoming));
+                sb.append(notifications(app.attendee.updates(user)));
+            }
+        }
+        return sb.toString();
+    }
+
+    private String eventTitle(int id) throws EMSException {
+        return app.store.findEvent(id).map(Event::getTitle).orElse("(deleted event)");
+    }
+    private static String notifications(List<Notification> list) {
+        List<List<String>> rows = new ArrayList<>();
+        for (Notification n : list) rows.add(List.of(Html.esc(n.createdAt().toLocalDate()), Html.esc(n.message())));
+        return "<h2>Notifications</h2>" + Html.table(List.of("Date", "Message"), rows);
+    }
+}
+
+/** Browse approved events. Attendees also register, subscribe and buy tickets here. */
+class EventServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    EventServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "Upcoming events"; }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        List<Event> list = app.attendee.browse();
+        if (list.isEmpty()) return "<p>No upcoming events.</p>";
+        boolean attendee = user.getRole() == Role.ATTENDEE;
+        StringBuilder sb = new StringBuilder();
+        if (attendee) sb.append("<p>Payments are simulated. Never enter a real card. Test card: 4111 1111 1111 1111, expiry 12/30.</p>");
+        for (Event e : list) {
+            sb.append("<h2>").append(Html.esc(e.getTitle())).append("</h2><p>")
+              .append(Html.esc(e.getDate() + " " + e.getTime() + " at " + e.getVenue())).append("<br>")
+              .append(Html.esc(e.getDescription())).append("</p>");
+            if (attendee) {
+                sb.append(Html.form(req, "/attendee/action", "", "Register", "action", "register", "eventId", e.getId()));
+                sb.append(Html.form(req, "/attendee/action", "", "Subscribe to updates", "action", "subscribe", "eventId", e.getId()));
+            }
+            for (Ticket t : app.attendee.ticketsFor(e.getId())) {
+                sb.append("<p>").append(String.format("Ticket #%d: price %.2f, %d available", t.getId(), t.getPrice(), t.available())).append("</p>");
+                if (attendee && t.available() > 0)
+                    sb.append(Html.form(req, "/attendee/action", Html.input("Quantity", "qty", "number", 1, true)
+                            + Html.input("Test card number", "card", "text", "", true)
+                            + Html.input("Expiry MM/YY", "expiry", "text", "", true), "Buy", "action", "buy", "ticketId", t.getId()));
+            }
+        }
+        return sb.toString();
+    }
+}
+
+class AttendeeActionServlet extends EventServlet {
+    private static final long serialVersionUID = 1L;
+    AttendeeActionServlet(AppContext app) { super(app); }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        switch (param(req, "action")) {
+            case "register" -> flash(req, app.attendee.register(user, intParam(req, "eventId")));
+            case "subscribe" -> flash(req, app.attendee.subscribe(user, intParam(req, "eventId")));
+            case "buy" -> {
+                Purchase p = app.attendee.purchaseTicket(user, intParam(req, "ticketId"), intParam(req, "qty"),
+                        param(req, "card"), param(req, "expiry"));
+                flash(req, String.format("Purchase confirmed. Purchase #%d, amount %.2f", p.id(), p.amount()));
+            }
+            default -> throw new ValidationException("Unknown action.");
+        }
+        return "/events";
+    }
+}
+
+class ProfileServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    ProfileServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "My profile"; }
+
+    @Override protected String view(HttpServletRequest req, User user) {
+        return Html.form(req, "/profile", Html.input("Name", "name", "text", user.getName(), true)
+                + Html.input("City", "city", "text", user.getCity(), false)
+                + Html.input("Preferences", "preferences", "text", user.getPreferences(), false), "Save");
+    }
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        flash(req, app.attendee.updateProfile(user, param(req, "name"), param(req, "city"), param(req, "preferences")));
+        return "/profile";
+    }
+}
+
+class OrganizerServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    OrganizerServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "My events"; }
+
+    private static String eventFields(Event e) {
+        return Html.input("Title", "title", "text", e == null ? "" : e.getTitle(), true)
+                + Html.input("Description", "description", "text", e == null ? "" : e.getDescription(), false)
+                + Html.input("Date", "date", "date", e == null ? "" : e.getDate(), true)
+                + Html.input("Time", "time", "time", e == null ? "" : e.getTime(), true)
+                + Html.input("Venue", "venue", "text", e == null ? "" : e.getVenue(), true);
+    }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        String path = "/organizer/events";
+        StringBuilder sb = new StringBuilder("<h2>Create event</h2>")
+                .append(Html.form(req, path, eventFields(null), "Create", "action", "create"));
+        for (Event e : app.organizer.myEvents(user)) {
+            sb.append("<h2>#").append(e.getId()).append(' ').append(Html.esc(e.getTitle())).append(" [").append(e.getStatus()).append("]</h2>");
+            sb.append(Html.form(req, path, eventFields(e), "Update", "action", "update", "eventId", e.getId()));
+            sb.append(Html.form(req, path, "", "Delete event", "action", "delete", "eventId", e.getId()));
+            for (Ticket t : app.organizer.ticketsFor(user, e.getId())) {
+                sb.append("<p>Ticket #").append(t.getId()).append(": ").append(t.getSold()).append(" sold of ").append(t.getQuantity()).append("</p>");
+                sb.append(Html.form(req, path, Html.input("Price", "price", "number", t.getPrice(), true)
+                        + Html.input("Quantity", "quantity", "number", t.getQuantity(), true),
+                        "Update ticket", "action", "updateTicket", "ticketId", t.getId()));
+            }
+            sb.append(Html.form(req, path, Html.input("Price", "price", "number", "", true)
+                    + Html.input("Quantity", "quantity", "number", "", true), "Add ticket", "action", "addTicket", "eventId", e.getId()));
+            sb.append(Html.form(req, path, Html.input("Message to attendees", "message", "text", "", true),
+                    "Send", "action", "message", "eventId", e.getId()));
+            List<List<String>> rows = new ArrayList<>();
+            for (Registration r : app.organizer.registrationsFor(user, e.getId())) {
+                Optional<User> who = app.store.findUser(r.attendeeId());
+                rows.add(List.of(Html.esc(who.map(User::getName).orElse("?")), Html.esc(who.map(User::getEmail).orElse("?")), Html.esc(r.status())));
+            }
+            sb.append("<h3>Registrations</h3>").append(Html.table(List.of("Name", "Email", "Status"), rows));
+        }
+        return sb.toString();
+    }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        switch (param(req, "action")) {
+            case "create" -> {
+                Event e = app.organizer.createEvent(user, param(req, "title"), param(req, "description"),
+                        LocalDate.parse(param(req, "date")), LocalTime.parse(param(req, "time")), param(req, "venue"));
+                flash(req, "Event created (" + e.getStatus() + ").");
+            }
+            case "update" -> flash(req, app.organizer.updateEvent(user, intParam(req, "eventId"), param(req, "title"),
+                    param(req, "description"), LocalDate.parse(param(req, "date")), LocalTime.parse(param(req, "time")), param(req, "venue")));
+            case "delete" -> flash(req, app.organizer.deleteEvent(user, intParam(req, "eventId")));
+            case "addTicket" -> {
+                app.organizer.createTicket(user, intParam(req, "eventId"), doubleParam(req, "price"), intParam(req, "quantity"));
+                flash(req, "Ticket created.");
+            }
+            case "updateTicket" -> flash(req, app.organizer.updateTicket(user, intParam(req, "ticketId"),
+                    doubleParam(req, "price"), intParam(req, "quantity")));
+            case "message" -> flash(req, "Message sent to "
+                    + app.organizer.sendMessage(user, intParam(req, "eventId"), param(req, "message")) + " attendee(s).");
+            default -> throw new ValidationException("Unknown action.");
+        }
+        return "/organizer/events";
+    }
+}
+
+class AdminUserServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    AdminUserServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "User management"; }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        String path = "/admin/users";
+        Object[] roles = Role.values();
+        StringBuilder sb = new StringBuilder("<h2>Create user</h2>").append(Html.form(req, path,
+                Html.input("Name", "name", "text", "", true) + Html.input("Email", "email", "email", "", true)
+                        + Html.input("Password", "password", "password", "", true) + Html.input("City", "city", "text", "", false)
+                        + Html.select("Role", "role", "ATTENDEE", roles), "Create", "action", "create"));
+        sb.append("<h2>Existing users</h2>");
+        for (User u : app.admin.listUsers(user)) {
+            sb.append(Html.form(req, path, "<strong>#" + u.getId() + "</strong>" + Html.input("Name", "name", "text", u.getName(), true)
+                    + Html.input("Email", "email", "email", u.getEmail(), true) + Html.select("Role", "role", u.getRole(), roles),
+                    "Save", "action", "update", "id", u.getId()));
+            if (u.getId() != user.getId())
+                sb.append(Html.form(req, path, "", "Delete #" + u.getId(), "action", "delete", "id", u.getId()));
+        }
+        return sb.toString();
+    }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        switch (param(req, "action")) {
+            case "create" -> flash(req, app.admin.createUser(user, param(req, "name"), param(req, "email"),
+                    req.getParameter("password"), Role.valueOf(param(req, "role")), param(req, "city")));
+            case "update" -> flash(req, app.admin.updateUser(user, intParam(req, "id"), param(req, "name"),
+                    param(req, "email"), Role.valueOf(param(req, "role"))));
+            case "delete" -> flash(req, app.admin.deleteUser(user, intParam(req, "id")));
+            default -> throw new ValidationException("Unknown action.");
+        }
+        return "/admin/users";
+    }
+}
+
+class AdminEventServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    AdminEventServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "Event approvals"; }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        List<Event> pending = app.admin.pendingEvents(user);
+        if (pending.isEmpty()) return "<p>No events are waiting for approval.</p>";
+        StringBuilder sb = new StringBuilder();
+        for (Event e : pending) {
+            sb.append("<h2>#").append(e.getId()).append(' ').append(Html.esc(e.getTitle())).append("</h2><p>")
+              .append(Html.esc(e.getDate() + " " + e.getTime() + " at " + e.getVenue())).append("<br>")
+              .append(Html.esc(e.getDescription())).append("</p>");
+            sb.append(Html.form(req, "/admin/events", "", "Approve", "action", "approve", "eventId", e.getId()));
+            sb.append(Html.form(req, "/admin/events", "", "Reject", "action", "reject", "eventId", e.getId()));
+        }
+        return sb.toString();
+    }
+
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        String action = param(req, "action");
+        if (!action.equals("approve") && !action.equals("reject")) throw new ValidationException("Unknown action.");
+        flash(req, app.admin.decide(user, intParam(req, "eventId"), action.equals("approve")));
+        return "/admin/events";
+    }
+}
+
+class AdminSettingsServlet extends PageServlet {
+    private static final long serialVersionUID = 1L;
+    AdminSettingsServlet(AppContext app) { super(app); }
+    @Override protected String title() { return "System settings"; }
+
+    @Override protected String view(HttpServletRequest req, User user) throws EMSException {
+        StringBuilder sb = new StringBuilder();
+        for (var s : app.admin.settings(user).entrySet())
+            sb.append(Html.form(req, "/admin/settings", Html.input(s.getKey(), "value", "text", s.getValue(), true),
+                    "Save", "key", s.getKey()));
+        return sb.toString();
+    }
+    @Override protected String submit(HttpServletRequest req, HttpServletResponse res, User user) throws EMSException {
+        flash(req, app.admin.updateSetting(user, param(req, "key"), param(req, "value")));
+        return "/admin/settings";
     }
 }
 
@@ -1283,7 +1825,7 @@ class ConsoleApp {
 
     private void register() throws Exception {
         title("REGISTER");
-        String name = ask("Name"), email = ask("Email"), pass = ask("Password (min 6 chars)"), city = ask("City");
+        String name = ask("Name"), email = ask("Email"), pass = ask("Password (min 8 chars)"), city = ask("City");
         Role role = ask("Role (1=Organizer, 2=Attendee)").equals("1") ? Role.ORGANIZER : Role.ATTENDEE;
         User u = users.selfRegister(name, email, pass, role, city);
         say("  Registration successful! You can now log in as " + u.getEmail());
@@ -1469,138 +2011,237 @@ class ConsoleApp {
 }
 
 /* ========================================================================== */
-/*  8. DEMO DATA + THREAD DEMONSTRATION                                       */
+/*  8. DEMO DATA                                                              */
 /* ========================================================================== */
 
 final class DemoData {
     private DemoData() { }
 
-    static void seed(UserService users, OrganizerService org, AdminService adm, AttendeeService att, User admin) throws EMSException {
-        User o = users.createAccount("Olivia Organizer", "organizer@ems.com", "org123", Role.ORGANIZER, "Delhi");
-        User a1 = users.createAccount("Arjun Attendee", "attendee@ems.com", "att123", Role.ATTENDEE, "Noida");
-        users.createAccount("Meera Attendee", "meera@ems.com", "att123", Role.ATTENDEE, "Delhi");
+    static void seed(AppContext app, User admin) throws EMSException {
+        if (app.store.findUserByEmail("organizer@example.com").isPresent()) return;
+        User o = app.users.createAccount("Olivia Organizer", "organizer@example.com", "Organizer123!", Role.ORGANIZER, "Delhi");
+        User a = app.users.createAccount("Arjun Attendee", "attendee@example.com", "Attendee123!", Role.ATTENDEE, "Noida");
 
-        Event tech = org.createEvent(o, "Java Tech Summit 2026", "Talks on modern Java", LocalDate.now().plusDays(20), LocalTime.of(10, 0), "Convention Centre");
-        Event music = org.createEvent(o, "Open Air Music Fest", "Live bands", LocalDate.now().plusDays(35), LocalTime.of(18, 30), "City Park");
-        org.createEvent(o, "Startup Pitch Night", "Pitch to investors", LocalDate.now().plusDays(10), LocalTime.of(17, 0), "Innovation Hub");
-        adm.decide(admin, tech.getId(), true);
-        adm.decide(admin, music.getId(), true);
-        org.createTicket(o, tech.getId(), 499.0, 100);
-        org.createTicket(o, music.getId(), 999.0, 5);   // tiny stock -> used by the concurrency demo
-        att.register(a1, tech.getId());
-        System.out.println("[demo] Seeded: organizer@ems.com/org123, attendee@ems.com/att123, meera@ems.com/att123");
-    }
-
-    /** 12 threads race for 5 tickets - exactly 5 must succeed (no overselling). */
-    static void concurrentPurchaseDemo(DataStore store, AttendeeService att, User attendee, int ticketId) throws Exception {
-        System.out.println("[demo] 12 threads competing for the remaining tickets of ticket #" + ticketId + " ...");
-        ExecutorService pool = Executors.newFixedThreadPool(12);
-        CountDownLatch startGun = new CountDownLatch(1);
-        List<Future<Boolean>> results = new ArrayList<>();
-        for (int i = 0; i < 12; i++) {
-            results.add(pool.submit(() -> {
-                startGun.await();
-                try { att.purchaseTicket(attendee, ticketId, 1, "4111 1111 1111 1111", "12/30"); return true; }
-                catch (SoldOutException e) { return false; }
-            }));
-        }
-        startGun.countDown();
-        int ok = 0;
-        for (Future<Boolean> f : results) if (f.get()) ok++;
-        pool.shutdown();
-        pool.awaitTermination(5, TimeUnit.SECONDS);
-        Ticket t = store.findTicket(ticketId).orElseThrow();
-        System.out.printf("[demo] successful=%d, rejected(sold out)=%d, sold=%d/%d  -> %s%n", ok, 12 - ok, t.getSold(), t.getQuantity(),
-                t.getSold() <= t.getQuantity() ? "NO OVERSELLING" : "BUG!");
+        Event tech = app.organizer.createEvent(o, "Java Tech Summit", "Talks on modern Java", LocalDate.now().plusDays(20), LocalTime.of(10, 0), "Convention Centre");
+        Event music = app.organizer.createEvent(o, "Open Air Music Fest", "Live bands", LocalDate.now().plusDays(35), LocalTime.of(18, 30), "City Park");
+        app.organizer.createEvent(o, "Startup Pitch Night", "Pitch to investors", LocalDate.now().plusDays(10), LocalTime.of(17, 0), "Innovation Hub");
+        app.admin.decide(admin, tech.getId(), true);
+        app.admin.decide(admin, music.getId(), true);
+        app.organizer.createTicket(o, tech.getId(), 499.0, 100);
+        app.organizer.createTicket(o, music.getId(), 999.0, 5);
+        app.attendee.register(a, tech.getId());
     }
 }
 
 /* ========================================================================== */
-/*  9. APPLICATION ENTRY POINT                                                */
+/*  9. CONFIGURATION AND BUILT-IN TESTS                                       */
 /* ========================================================================== */
 
-public class EventManagementSystem {
+final class Config {
+    static final String DEFAULT_DB_URL = "jdbc:h2:file:./data/event-management";
+    private Config() { }
+
+    static String env(String name, String fallback) {
+        String value = System.getenv(name);
+        return value == null || value.isBlank() ? fallback : value;
+    }
+}
+
+/** Dependency-free test runner:  --test  (add --jdbc-url jdbc:h2:mem:test to test the JDBC store). */
+final class SelfTest {
+    private interface Step { void run() throws Exception; }
+    private int passed, failed;
+
+    private void check(String name, boolean condition) {
+        if (condition) passed++; else failed++;
+        System.out.println((condition ? "  PASS  " : "  FAIL  ") + name);
+    }
+    private void rejects(String name, Class<? extends Exception> type, Step step) {
+        try { step.run(); check(name, false); }
+        catch (Exception e) { check(name, type.isInstance(e)); }
+    }
+
+    static boolean run(DataStore store) throws Exception {
+        SelfTest t = new SelfTest();
+        try (AppContext app = new AppContext(store)) {
+            t.all(app);
+        }
+        System.out.println("Tests passed: " + t.passed + ", failed: " + t.failed);
+        return t.failed == 0;
+    }
+
+    private void all(AppContext app) throws Exception {
+        String h1 = Security.hash("Secret123!"), h2 = Security.hash("Secret123!");
+        check("password hashes are salted", !h1.equals(h2));
+        check("correct password verifies", Security.verify("Secret123!", h1));
+        check("wrong password is rejected", !Security.verify("secret123!", h1));
+        check("malformed stored hash is rejected", !Security.verify("x", "not-a-hash"));
+        check("HTML is escaped", Html.esc("<a b='\"&'>").equals("&lt;a b=&#39;&quot;&amp;&#39;&gt;"));
+
+        User admin = app.ensureAdmin();
+        User org = app.users.selfRegister("Org", "org@test.com", "Password1!", Role.ORGANIZER, "Delhi");
+        User att = app.users.selfRegister("Att", "att@test.com", "Password1!", Role.ATTENDEE, "Noida");
+        check("login succeeds", app.users.login("att@test.com", "Password1!").getId() == att.getId());
+        rejects("bad login fails", AuthException.class, () -> app.users.login("att@test.com", "nope"));
+        rejects("duplicate email fails", ValidationException.class,
+                () -> app.users.selfRegister("A", "att@test.com", "Password1!", Role.ATTENDEE, ""));
+        rejects("short password fails", ValidationException.class,
+                () -> app.users.selfRegister("A", "b@test.com", "short", Role.ATTENDEE, ""));
+        rejects("admin cannot self-register", AccessDeniedException.class,
+                () -> app.users.selfRegister("A", "c@test.com", "Password1!", Role.ADMIN, ""));
+        rejects("attendee cannot list users", AccessDeniedException.class, () -> app.admin.listUsers(att));
+        rejects("admin cannot demote itself", ValidationException.class,
+                () -> app.admin.updateUser(admin, admin.getId(), "", "", Role.ATTENDEE));
+
+        Event e = app.organizer.createEvent(org, "Summit", "Talks", LocalDate.now().plusDays(5), LocalTime.of(10, 0), "Hall");
+        rejects("pending event is closed", ValidationException.class, () -> app.attendee.register(att, e.getId()));
+        app.admin.decide(admin, e.getId(), true);
+        app.attendee.register(att, e.getId());
+        check("registration recorded", app.organizer.registrationsFor(org, e.getId()).size() == 1);
+        rejects("duplicate registration fails", ValidationException.class, () -> app.attendee.register(att, e.getId()));
+
+        Ticket ticket = app.organizer.createTicket(org, e.getId(), 100, 5);
+        rejects("NaN price fails", ValidationException.class, () -> app.organizer.createTicket(org, e.getId(), Double.NaN, 1));
+        rejects("bad card fails", ValidationException.class,
+                () -> app.attendee.purchaseTicket(att, ticket.getId(), 1, "1234", "12/30"));
+
+        ExecutorService pool = Executors.newFixedThreadPool(12);
+        List<Future<Boolean>> results = new ArrayList<>();
+        for (int i = 0; i < 12; i++) results.add(pool.submit(() -> {
+            try { app.attendee.purchaseTicket(att, ticket.getId(), 1, "4111111111111111", "12/30"); return true; }
+            catch (SoldOutException ex) { return false; }
+        }));
+        int sold = 0;
+        for (Future<Boolean> f : results) if (f.get()) sold++;
+        pool.shutdown();
+        check("12 buyers, 5 tickets: exactly 5 succeed", sold == 5);
+        check("stock is not oversold", app.store.findTicket(ticket.getId()).orElseThrow().getSold() == 5);
+        rejects("quantity below sold fails", ValidationException.class,
+                () -> app.organizer.updateTicket(org, ticket.getId(), 100, 4));
+        app.organizer.updateTicket(org, ticket.getId(), 150, 8);
+        check("ticket update keeps sold count", app.store.findTicket(ticket.getId()).orElseThrow().getSold() == 5);
+
+        LoginThrottle throttle = new LoginThrottle(3, Duration.ofMinutes(1));
+        for (int i = 0; i < 3; i++) throttle.failed("k");
+        check("login locks after repeated failures", throttle.isLocked("k"));
+
+        app.notifier.flush();
+        check("notifications delivered", !app.attendee.updates(att).isEmpty());
+        app.admin.deleteUser(admin, org.getId());
+        check("deleting organizer removes events", app.store.findEvent(e.getId()).isEmpty());
+    }
+}
+
+/* ========================================================================== */
+/*  10. ENTRY POINTS: servlet container listener and console main             */
+/* ========================================================================== */
+
+/**
+ * Deployed in Tomcat, this class registers all filters and servlets.
+ * Run from the command line, main() starts the console UI.
+ */
+@WebListener
+public class EventManagementSystem implements ServletContextListener {
+
+    private AppContext app;
+
+    @Override public void contextInitialized(ServletContextEvent event) {
+        ServletContext ctx = event.getServletContext();
+        try {
+            app = new AppContext(openStore(
+                    Config.env("EVENT_DB_URL", Config.DEFAULT_DB_URL),
+                    Config.env("EVENT_DB_USER", "sa"),
+                    Config.env("EVENT_DB_PASSWORD", "")));
+            User admin = app.ensureAdmin();
+            if (Boolean.parseBoolean(Config.env("EVENT_DEMO", "false"))) DemoData.seed(app, admin);
+        } catch (EMSException e) {
+            if (app != null) app.close();
+            throw new IllegalStateException("Startup failed: " + e.getMessage(), e);
+        }
+
+        SessionCookieConfig cookie = ctx.getSessionCookieConfig();
+        cookie.setHttpOnly(true);
+        cookie.setAttribute("SameSite", "Strict");
+        // The container marks the cookie Secure on HTTPS requests; set this behind a TLS-terminating proxy.
+        if (Boolean.parseBoolean(Config.env("EVENT_COOKIE_SECURE", "false"))) cookie.setSecure(true);
+        ctx.setSessionTrackingModes(Set.of(SessionTrackingMode.COOKIE));
+
+        ctx.addFilter("security", new SecurityFilter()).addMappingForUrlPatterns(null, false, "/*");
+        ctx.addFilter("auth", new AuthFilter(app)).addMappingForUrlPatterns(null, false, "/*");
+
+        ctx.addServlet("home", new HomeServlet()).addMapping("");
+        ctx.addServlet("login", new LoginServlet(app)).addMapping("/login");
+        ctx.addServlet("register", new RegisterServlet(app)).addMapping("/register");
+        ctx.addServlet("logout", new LogoutServlet()).addMapping("/logout");
+        ctx.addServlet("dashboard", new DashboardServlet(app)).addMapping("/dashboard");
+        ctx.addServlet("events", new EventServlet(app)).addMapping("/events");
+        ctx.addServlet("attendee", new AttendeeActionServlet(app)).addMapping("/attendee/action");
+        ctx.addServlet("profile", new ProfileServlet(app)).addMapping("/profile");
+        ctx.addServlet("organizer", new OrganizerServlet(app)).addMapping("/organizer/events");
+        ctx.addServlet("adminUsers", new AdminUserServlet(app)).addMapping("/admin/users");
+        ctx.addServlet("adminEvents", new AdminEventServlet(app)).addMapping("/admin/events");
+        ctx.addServlet("adminSettings", new AdminSettingsServlet(app)).addMapping("/admin/settings");
+    }
+
+    @Override public void contextDestroyed(ServletContextEvent event) {
+        if (app != null) app.close();
+    }
+
+    private static DataStore openStore(String url, String user, String password) throws EMSException {
+        return new JdbcStore(url, user, password);
+    }
 
     public static void main(String[] args) {
-        String jdbcUrl = null, jdbcUser = null, jdbcPass = null;
-        boolean web = false, demo = false;
-        int port = 8080;
+        String url = null;
+        String user = Config.env("EVENT_DB_USER", "sa");
+        String password = Config.env("EVENT_DB_PASSWORD", "");
+        boolean memory = false, demo = false, test = false;
+        for (int i = 0; i < args.length; i++) {
+            boolean hasValue = i + 1 < args.length;
+            if (args[i].equals("--jdbc-url") && hasValue) url = args[++i];
+            else if (args[i].equals("--jdbc-user") && hasValue) user = args[++i];
+            else if (args[i].equals("--jdbc-pass") && hasValue) password = args[++i];
+            else if (args[i].equals("--memory")) memory = true;
+            else if (args[i].equals("--demo")) demo = true;
+            else if (args[i].equals("--test")) test = true;
+            else { usage(); return; }
+        }
 
         try {
-            for (int i = 0; i < args.length; i++) {
-                switch (args[i]) {
-                    case "--jdbc-url" -> jdbcUrl = args[++i];
-                    case "--jdbc-user" -> jdbcUser = args[++i];
-                    case "--jdbc-pass" -> jdbcPass = args[++i];
-                    case "--web" -> web = true;
-                    case "--port" -> port = Integer.parseInt(args[++i]);
-                    case "--demo" -> demo = true;
-                    default -> { usage(); return; }
+            if (test) {
+                if (url != null && !url.contains(":mem:")) {
+                    System.err.println("Tests create and delete data: use an in-memory database URL (containing ':mem:').");
+                    System.exit(2);
                 }
+                boolean ok = SelfTest.run(url == null ? new InMemoryStore() : openStore(url, user, password));
+                if (!ok) System.exit(1);
+                return;
             }
-        } catch (ArrayIndexOutOfBoundsException | NumberFormatException e) { usage(); return; }
-
-        try {
-            DataStore store = jdbcUrl == null ? new InMemoryStore() : new JdbcStore(jdbcUrl, jdbcUser, jdbcPass);
-            System.out.println("[init] Storage: " + (jdbcUrl == null ? "in-memory collections" : "JDBC -> " + jdbcUrl));
-
-            // default settings (only written if missing)
-            Map<String, String> defaults = new LinkedHashMap<>();
-            defaults.put("system_name", "Online Event Management System");
-            defaults.put("auto_approve_events", "false");
-            defaults.put("max_tickets_per_purchase", "10");
-            defaults.put("session_timeout_minutes", "30");
-            for (var d : defaults.entrySet()) if (store.getSetting(d.getKey(), null) == null) store.setSetting(d.getKey(), d.getValue());
-
-            // wire up services (dependency injection by constructor)
-            NotificationService notifier = new NotificationService(store);
-            UserService users = new UserService(store);
-            AdminService adminSvc = new AdminService(store, users, notifier);
-            OrganizerService orgSvc = new OrganizerService(store, notifier);
-            AttendeeService attSvc = new AttendeeService(store, notifier, new MockPaymentProcessor(), users);
-            StatsService stats = new StatsService(store);
-
-            // default admin
-            User admin = store.findUserByEmail("admin@ems.com").orElse(null);
-            if (admin == null) admin = users.createAccount("System Admin", "admin@ems.com", "admin123", Role.ADMIN, "HQ");
-            System.out.println("[init] Default admin -> admin@ems.com / admin123");
-
-            if (demo) {
-                if (store.findUserByEmail("organizer@ems.com").isPresent()) {
-                    System.out.println("[demo] Demo data already present - skipping seeding.");
-                } else {
-                    DemoData.seed(users, orgSvc, adminSvc, attSvc, admin);
-                    User attendee = store.findUserByEmail("attendee@ems.com").orElseThrow();
-                    int scarceTicket = -1;
-                    for (Event ev : store.events())
-                        for (Ticket t : store.ticketsForEvent(ev.getId()))
-                            if (t.getQuantity() == 5) scarceTicket = t.getId();
-                    DemoData.concurrentPurchaseDemo(store, attSvc, attendee, scarceTicket);
-                    notifier.flush();
-                }
-            }
-
-            if (web) {
-                new WebServer(port, store, users, adminSvc, orgSvc, attSvc, stats).start();
-                System.out.println("[web] Server running at http://localhost:" + port + "/   (Ctrl+C to stop)");
-            } else {
-                new ConsoleApp(store, users, adminSvc, orgSvc, attSvc, stats, notifier).run();
+            if (url == null) url = Config.env("EVENT_DB_URL", Config.DEFAULT_DB_URL);
+            DataStore store = memory ? new InMemoryStore() : openStore(url, user, password);
+            System.out.println("[init] Storage: " + (memory ? "in-memory collections (not saved)" : "JDBC -> " + url));
+            try (AppContext app = new AppContext(store)) {
+                User admin = app.ensureAdmin();
+                if (demo) DemoData.seed(app, admin);
+                new ConsoleApp(app.store, app.users, app.admin, app.organizer, app.attendee, app.stats, app.notifier).run();
             }
         } catch (EMSException e) {
             System.err.println("Startup failed: " + e.getMessage());
+            System.exit(1);
         } catch (Exception e) {
             System.err.println("Unexpected failure: " + e);
+            System.exit(1);
         }
     }
 
     private static void usage() {
         System.out.println("""
-                Usage: java EventManagementSystem [options]
-                  --demo                 seed sample data and run the multi-thread purchase demo
-                  --web                  start the HTTP server instead of the console UI
-                  --port <n>             HTTP port (default 8080)
-                  --jdbc-url <url>       use JDBC storage, e.g. jdbc:sqlite:ems.db or jdbc:mysql://localhost:3306/ems
-                  --jdbc-user <user>     JDBC username (MySQL)
-                  --jdbc-pass <pass>     JDBC password (MySQL)""");
+                Usage: java EventManagementSystem [options]      (console UI; the web UI runs in Tomcat)
+                  --demo                 add sample accounts and events
+                  --memory               do not save data (in-memory collections)
+                  --test                 run the built-in tests
+                  --jdbc-url <url>       database URL (default jdbc:h2:file:./data/event-management)
+                  --jdbc-user <user>     database user (default sa)
+                  --jdbc-pass <pass>     database password""");
     }
 }
