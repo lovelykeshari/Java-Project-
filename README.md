@@ -1,127 +1,113 @@
 # Online Event Management System
 
-A Java 17 / Jakarta Servlet web application for managing event submissions, approvals, attendee registrations, and user accounts. It is designed as a compact academic project that demonstrates requirement analysis, object-oriented design, Java collections and exceptions, background threads, JDBC, transactions, and servlet sessions.
+A Java 17 / Jakarta Servlet web application for event submission, approval, registration, ticketing and user management. The application code is in one file, `src/main/java/EventManagementSystem.java`. It also has a console interface.
 
 ## Review rubric coverage
 
-| Rubric area | Where it appears |
+| Rubric area | Where it appears in the file |
 | --- | --- |
-| Problem understanding and solution design | Requirements, user roles, workflows, and architecture below |
-| Core Java concepts | `model`, `service`, and `util` packages: encapsulated domain objects, enums, collections, custom exceptions, and `EventReminderWorker` |
-| Database integration (JDBC) | `JdbcEventRepository`, `JdbcRegistrationRepository`, `JdbcUserRepository`, `Database`, and `src/main/resources/schema.sql` |
-| Servlets and web integration | `LoginServlet`, `EventServlet`, `RegistrationServlet`, `LogoutServlet`, `AuthFilter`; HTTP request/response and `HttpSession` |
+| Problem understanding and design | Requirements and architecture below |
+| Core Java | Model classes, records, enums, custom exceptions, collections, `ExecutorService` (`NotificationService`) |
+| Database (JDBC) | `JdbcStore`: schema, `PreparedStatement` CRUD, purchase transaction |
+| Servlets and web | Servlets, `SecurityFilter`, `AuthFilter`, `HttpSession`, HTML forms |
 
-## Requirement analysis
+## Roles and features
 
-### Users and goals
-
-- **Administrator:** manage user accounts, approve or reject event submissions, and review system activity.
-- **Event organizer:** submit events, edit their own pending events, and view registrations for approved events.
-- **Attendee:** browse approved events and register once for each event.
-
-### Functional requirements
-
-1. Authenticate users and retain the signed-in identity and role in an HTTP session.
-2. Submit event proposals with title, description, venue, date/time, capacity, ticket price, and organizer.
-3. Allow an administrator to approve or reject submitted events.
-4. List approved events and allow attendees to register subject to capacity and duplicate-registration checks.
-5. Let organizers view attendee registrations for their events; let administrators list and manage users.
-6. Persist data in a relational database using parameterized JDBC statements.
-7. Run a small background reminder worker to demonstrate safe thread lifecycle and collection use. In production, reminders would be dispatched through a durable job queue and delivery service.
-
-### Quality requirements and scope
-
-- Use role checks on server-side endpoints; do not trust a role supplied by a browser form.
-- Validate input and report expected failures as readable HTTP responses.
-- Use database constraints and transactions to protect capacity and registration integrity.
-- This is an educational starter, not a production ticketing/payment system. Passwords are hashed with PBKDF2; there is no payment processing, email delivery, CSRF protection, or production secret management. Add those before real deployment.
+- **Admin:** manage users, approve or reject events, change settings, view statistics and recent activity.
+- **Organizer:** create, update and delete own events, manage tickets, view registrations, message attendees.
+- **Attendee:** browse approved events, register or subscribe, buy tickets (simulated payment), manage profile.
 
 ## Design
 
 ```text
-Browser
-  -> Servlets + AuthFilter (HTTP, sessions, role checks)
-  -> EventService / RegistrationService / UserService (validation and workflows)
-  -> Repository interfaces
-  -> JDBC repositories + Database (prepared statements, transactions)
-  -> H2 database (schema.sql)
+Browser -> SecurityFilter -> AuthFilter -> Servlets
+Console ----------------------------------> Services (rules and role checks)
+                                              -> DataStore (DAO interface)
+                                                   -> JdbcStore (H2) | InMemoryStore
 ```
 
-Domain objects (`User`, `Event`, `Registration`) keep data and behavior together. Services enforce application rules. Repositories isolate SQL. `RegistrationService` reserves a seat and inserts a registration within one transaction. The servlet layer converts HTTP input/output and stores only the authenticated user ID and role in the session.
+The file is divided into numbered sections: exceptions, model, utilities, persistence, services, web, console, demo data, configuration and tests, entry points. It uses no packages and no JSP; servlets generate the HTML.
 
 ## Requirements
 
 - JDK 17 or newer
-- Maven 3.8+
-- Apache Tomcat 10.1 (Jakarta Servlet 6)
+- Maven 3.8+ (downloads the Servlet API and the H2 driver on first build, so it needs internet access)
+- Apache Tomcat 10.1 for the web interface
 
-## Build and run
-
-1. From this directory, build the WAR:
-
-   ```bash
-   mvn clean package
-   ```
-
-2. Copy `target/online-event-management.war` into Tomcat 10.1's `webapps` directory and start Tomcat.
-3. Open `http://localhost:8080/online-event-management/`.
-
-On first application startup, the H2 database is created at `./data/event-management` relative to Tomcat's working directory, and `schema.sql` initializes its tables. Set `EVENT_DB_URL`, `EVENT_DB_USER`, and `EVENT_DB_PASSWORD` to override the database connection. Ensure the Tomcat process can write to the database directory.
-
-### Demo users
-
-The initializer creates these accounts if they do not already exist. Change the passwords before any shared deployment.
-
-| Role | Email | Password |
-| --- | --- | --- |
-| Admin | `admin@example.com` | `Admin123!` |
-| Organizer | `organizer@example.com` | `Organizer123!` |
-| Attendee | `attendee@example.com` | `Attendee123!` |
-
-The login form is available at `/login`. After login, role-appropriate pages are served under `/events`, `/registrations`, and `/admin/users`. Forms use ordinary HTML generated by the servlets; the project contains no JavaScript.
-
-## Endpoint guide
-
-| Method and path | Access | Purpose |
-| --- | --- | --- |
-| `GET/POST /login` | Public | Sign in and create a session |
-| `POST /logout` | Signed in | Invalidate session |
-| `GET /events` | Signed in | Browse approved events |
-| `POST /events` | Organizer | Submit an event for review |
-| `POST /events/decision` | Admin | Approve/reject an event |
-| `GET /registrations` | Attendee or organizer | Register for an event or view organizer registrations |
-| `GET/POST /admin/users` | Admin | List, create, and delete user accounts |
-
-For ease of review, servlets return simple HTML and status codes directly. The filter protects restricted paths, while services also validate ownership and workflow rules.
-
-## Database model
-
-- `users`: unique email, display name, role, salted PBKDF2 password hash.
-- `events`: organizer foreign key, event details, approval status, capacity and ticket price.
-- `registrations`: attendee/event foreign keys and a unique `(event_id, attendee_id)` constraint.
-
-`schema.sql` is the canonical schema. SQL is executed with `PreparedStatement`; registration uses a JDBC transaction and row-level locking to prevent overbooking.
-
-## Project structure
+## Project layout
 
 ```text
-src/main/java/com/example/eventmanagement/
-  config/        Database and application lifecycle
-  model/         User, Event, Registration, Role, EventStatus
-  repository/    JDBC repositories and transaction support
-  service/       Validation and business workflows
-  servlet/       Login, event, registration, admin, logout endpoints
-  filter/        Session authentication and role access
-  util/          Password hashing, HTML escaping, domain exceptions
-src/main/resources/schema.sql
+pom.xml
+README.md
+src/main/java/EventManagementSystem.java
 ```
 
-## Notes
+## Run the web application
 
-- H2 is embedded for a zero-configuration demonstration; JDBC repositories can be adapted to PostgreSQL or MySQL by changing the driver and connection URL.
-- A daemon reminder worker uses a `BlockingQueue` and `ExecutorService`, and is stopped by the servlet context listener.
-- Do not commit real credentials or database files. The local H2 database is created at runtime and is not included in this repository.
+```bash
+mvn clean package
+```
 
-## License
+Copy `target/online-event-management.war` into Tomcat's `webapps` directory, start Tomcat and open `http://localhost:8080/online-event-management/`.
 
-Use and adapt this educational sample for your project. Add a license file if you choose a specific open-source license.
+## Run the console and tests
+
+```bash
+mvn compile exec:java                          # console, H2 database
+mvn compile exec:java -Dexec.args="--demo"     # console with sample data
+mvn compile exec:java -Dexec.args="--memory"   # nothing is saved
+mvn compile exec:java -Dexec.args="--test"     # tests, in-memory store
+mvn compile exec:java -Dexec.args="--test --jdbc-url jdbc:h2:mem:test"   # tests, JDBC store
+```
+
+The tests are built into the application file. They cover hashing, roles, approval, registration, concurrent ticket sales and login lockout. They do not cover the servlets, and `mvn test` does not run them.
+
+## Configuration
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `EVENT_DB_URL` | `jdbc:h2:file:./data/event-management` | Database URL |
+| `EVENT_DB_USER` / `EVENT_DB_PASSWORD` | `sa` / empty | Database login |
+| `EVENT_ADMIN_PASSWORD` | `Admin123!` | Password for the admin account when first created (8+ characters) |
+| `EVENT_DEMO` | `false` | `true` adds demo accounts and events in Tomcat |
+| `EVENT_COOKIE_SECURE` | `false` | `true` forces Secure cookies, e.g. behind an HTTPS proxy |
+
+The H2 path is relative to the directory the program (or Tomcat) is started from, which must be writable. Do not open the same H2 file from the console while Tomcat is running.
+
+MySQL and SQLite dialects are present, but their drivers are not in `pom.xml`; add the driver and set `EVENT_DB_URL`.
+
+## Accounts
+
+| Role | Email | Password | Created |
+| --- | --- | --- | --- |
+| Admin | `admin@example.com` | `Admin123!` | Always |
+| Organizer | `organizer@example.com` | `Organizer123!` | Demo data only |
+| Attendee | `attendee@example.com` | `Attendee123!` | Demo data only |
+
+Change these before any shared deployment.
+
+## Web pages
+
+| Path | Access | Purpose |
+| --- | --- | --- |
+| `/login`, `/register` | Public | Sign in; create an organizer or attendee account |
+| `/logout` (POST) | Signed in | End the session |
+| `/dashboard`, `/events` | Signed in | Role dashboard; approved upcoming events |
+| `/attendee/action` (POST), `/profile` | Attendee | Register, subscribe, buy; edit profile |
+| `/organizer/events` | Organizer | Events, tickets, registrations, messages |
+| `/admin/users`, `/admin/events`, `/admin/settings` | Admin | Users, approvals, settings |
+
+## Security
+
+- PBKDF2-HMAC-SHA256 with a random salt per password, 600,000 iterations
+- New session on login; `HttpOnly`, `SameSite=Strict`, cookie-only sessions with a configurable timeout
+- CSRF token required on every POST
+- Role re-checked from the database on every request, and again in the services
+- Five failed logins for one email and address lock that pair for five minutes
+- HTML escaping, security response headers, parameterized SQL
+
+Limits: the lockout and activity log are held in memory, there is no HTTPS setup, password reset or email delivery, and payment is a mock. **Never enter a real card number.** This is an academic project, not a production ticketing system.
+
+## Upgrading from the earlier version
+
+Databases created by the old file cannot be reused: password hashes and column sizes changed. Start with a new database. The old `--web` and `--port` options and the `/api/...` text endpoints are replaced by the Tomcat web pages.
