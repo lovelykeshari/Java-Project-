@@ -1,0 +1,5 @@
+# Copy this file to src/main/resources/db.properties for local development (never commit real credentials).
+# Environment variables (EMS_DB_URL, EMS_DB_USER, EMS_DB_PASSWORD) override these values.
+db.url=jdbc:mysql://localhost:3306/online_event_management?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+db.user=root
+db.password=CHANGE_ME

@@ -1,0 +1,14 @@
+<%@ page contentType="text/html; charset=UTF-8" pageEncoding="UTF-8" %>
+<footer class="footer">
+    <div class="container footer-inner">
+        <div>
+            <strong>EventPulse</strong> — Online Event Management System &middot; Java 17 &bull; Jakarta Servlet 6 &bull; JSP &bull; MySQL JDBC
+        </div>
+        <div>
+            GUVI Hackathon Review 2 Architecture Prototype
+        </div>
+    </div>
+</footer>
+<script src="${pageContext.request.contextPath}/assets/js/app.js"></script>
+</body>
+</html>

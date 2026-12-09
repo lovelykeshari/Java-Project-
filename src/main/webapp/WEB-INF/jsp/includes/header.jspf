@@ -1,0 +1,52 @@
+<%@ page contentType="text/html; charset=UTF-8" pageEncoding="UTF-8" %>
+<%@ taglib prefix="c" uri="jakarta.tags.core" %>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><c:out value="${pageTitle != null ? pageTitle : 'EventPulse — Online Event Management System'}" /></title>
+    <link rel="stylesheet" href="${pageContext.request.contextPath}/assets/css/style.css">
+</head>
+<body>
+<header class="navbar">
+    <div class="container navbar-inner">
+        <a class="brand" href="${pageContext.request.contextPath}/">
+            <span class="brand-mark">EP</span>
+            <span>EventPulse</span>
+        </a>
+
+        <button id="navToggle" class="nav-toggle" type="button" aria-label="Toggle navigation">&#9776; Menu</button>
+
+        <nav id="navLinks" class="nav-links">
+            <a class="nav-link ${activePage == 'home' ? 'active' : ''}" href="${pageContext.request.contextPath}/">Home</a>
+            <a class="nav-link ${activePage == 'events' ? 'active' : ''}" href="${pageContext.request.contextPath}/events">Events</a>
+            <a class="nav-link ${activePage == 'admin' ? 'active' : ''}" href="${pageContext.request.contextPath}/admin/dashboard">Admin</a>
+            <a class="nav-link ${activePage == 'organizer' ? 'active' : ''}" href="${pageContext.request.contextPath}/organizer/dashboard">Organizer</a>
+            <a class="nav-link ${activePage == 'attendee' ? 'active' : ''}" href="${pageContext.request.contextPath}/attendee/dashboard">Attendee</a>
+        </nav>
+
+        <div class="nav-actions">
+            <a href="${pageContext.request.contextPath}/db-status"
+               class="db-pill ${dbStatus != null && dbStatus.connected() ? 'connected' : 'disconnected'}"
+               title="<c:out value='${dbStatus != null ? dbStatus.message() : "Database status"}'/>">
+                <span class="db-dot"></span>
+                <span><c:out value="${dbStatus != null && dbStatus.connected() ? 'MySQL Connected' : 'MySQL Disconnected'}" /></span>
+            </a>
+
+            <c:choose>
+                <c:when test="${sessionScope.authUser != null}">
+                    <span class="badge badge-approved"><c:out value="${sessionScope.authUser.role}" /></span>
+                    <form method="post" action="${pageContext.request.contextPath}/logout" style="margin:0;">
+                        <input type="hidden" name="csrf" value="<c:out value='${sessionScope.csrfToken}'/>">
+                        <button class="btn btn-secondary btn-sm" type="submit">Logout</button>
+                    </form>
+                </c:when>
+                <c:otherwise>
+                    <a class="btn btn-secondary btn-sm" href="${pageContext.request.contextPath}/login">Login</a>
+                    <a class="btn btn-primary btn-sm" href="${pageContext.request.contextPath}/register">Register</a>
+                </c:otherwise>
+            </c:choose>
+        </div>
+    </div>
+</header>
